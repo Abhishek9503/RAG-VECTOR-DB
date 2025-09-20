@@ -10,41 +10,69 @@ export class ChatService {
 
     async generateResponse(message, sessionId) {
         try {
+            // Get previous chat history for context
+            const chatHistory = await this.getChatHistory(sessionId, 10); // Last 10 messages for context
+
             // Search for relevant context (using same pattern as dummyVectorDb)
             const relevantChunks = await this.embeddingService.searchSimilarChunks(message, 3);
 
-            // Prepare context from relevant chunks (matching dummyVectorDb format)
-            const context = relevantChunks
+            // Check if we found any relevant document context
+            const hasRelevantContext = relevantChunks.length > 0 &&
+                relevantChunks.some(chunk => chunk.pageContent && chunk.pageContent.trim().length > 0);
+
+            // Prepare context from relevant chunks
+            const documentContext = relevantChunks
                 .map(chunk => chunk.pageContent)
                 .join('\n\n');
 
-            // System prompt matching dummyVectorDb pattern
-            const systemPrompt = `You are a helpful assistant. Use the following context to answer the question. If the context does not contain the answer, respond with "I don't know".`;
+            // Build conversation history for the LLM with improved system prompt
+            const conversationMessages = [
+                {
+                    role: "system",
+                    content: `You are a helpful and knowledgeable AI assistant. You can answer questions using multiple sources of information:
 
-            const userQuery = `Question: ${message}
-Context: ${context}
-Answer: `;
+${hasRelevantContext ? `Available Document Context:
+${documentContext}
 
-            // Generate response using Groq (same model as dummyVectorDb)
+` : ''}Instructions:
+- If the user's question is related to the uploaded documents and you have relevant document context, use that information primarily
+- If no relevant document context is available, or if the question is general knowledge, answer using your training knowledge
+- You can have normal conversations about any topic, not just document-related questions
+- Always maintain conversation continuity by referencing previous messages when relevant
+- Be helpful, conversational, and informative
+- If you're specifically asked about document content but no relevant context is found, then mention you don't have relevant information in the uploaded documents
+
+Remember: You are a general-purpose AI assistant who can also access document information when available.`
+                }
+            ];
+
+            // Add chat history to provide conversation context
+            chatHistory.forEach(msg => {
+                conversationMessages.push({
+                    role: msg.message_type === 'user' ? 'user' : 'assistant',
+                    content: msg.content
+                });
+            });
+
+            // Add current user message
+            conversationMessages.push({
+                role: 'user',
+                content: message
+            });
+
+            // Generate response using Groq with full conversation context
             const completion = await this.groq.chat.completions.create({
-                messages: [
-                    {
-                        role: "system",
-                        content: systemPrompt
-                    },
-                    {
-                        role: "user",
-                        content: userQuery
-                    }
-                ],
-                model: "llama-3.3-70b-versatile"
+                messages: conversationMessages,
+                model: "llama-3.3-70b-versatile",
+                temperature: 0.7,
+                max_tokens: 1000
             });
 
             const response = completion.choices[0].message.content;
 
             // Save chat messages to database
             await this.saveChatMessage(sessionId, 'user', message, null);
-            await this.saveChatMessage(sessionId, 'assistant', response, context);
+            await this.saveChatMessage(sessionId, 'assistant', response, hasRelevantContext ? documentContext : null);
 
             return {
                 response,
@@ -94,17 +122,17 @@ Answer: `;
           SELECT message_type, content, created_at
           FROM chat_messages
           WHERE session_id = $1
-          ORDER BY created_at DESC
+          ORDER BY created_at ASC
           LIMIT $2
         `, [sessionId, limit]);
 
-                return result.rows.reverse(); // Return in chronological order
+                return result.rows; // Return in chronological order (oldest first)
             } finally {
                 client.release();
             }
         } catch (error) {
             console.error('Error getting chat history:', error);
-            throw error;
+            return []; // Return empty array if error to prevent breaking chat
         }
     }
 }
